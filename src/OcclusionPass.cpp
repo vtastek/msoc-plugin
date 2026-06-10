@@ -163,6 +163,13 @@ static std::vector<VisibleGeomCallback> g_visibleGeomObservers;
 static std::vector<void*> g_visCallbackNodes;   // reused each frame, avoids alloc
 static std::vector<float> g_visCallbackBounds;  // xyzr per node, reused each frame
 
+// Occluded-geom observers - complement of the visible set. Receive the nodes whose
+// verdict IS Occluded/CachedOccluded, for consumers that subtract occlusion from
+// their own deterministic visible set (MGE-XE cache cull refinement).
+static std::vector<VisibleGeomCallback> g_occludedGeomObservers;
+static std::vector<void*> g_occCallbackNodes;   // reused each frame, avoids alloc
+static std::vector<float> g_occCallbackBounds;  // xyzr per node, reused each frame
+
 // ============================================================
 // Frame counters & diagnostic state
 // ============================================================
@@ -439,6 +446,15 @@ void registerVisibleGeomCallback(VisibleGeomCallback cb) {
 void unregisterVisibleGeomCallback(VisibleGeomCallback cb) {
     auto it = std::find(g_visibleGeomObservers.begin(), g_visibleGeomObservers.end(), cb);
     if (it != g_visibleGeomObservers.end()) g_visibleGeomObservers.erase(it);
+}
+void registerOccludedGeomCallback(VisibleGeomCallback cb) {
+    if (!cb) return;
+    if (std::find(g_occludedGeomObservers.begin(), g_occludedGeomObservers.end(), cb) != g_occludedGeomObservers.end()) return;
+    g_occludedGeomObservers.push_back(cb);
+}
+void unregisterOccludedGeomCallback(VisibleGeomCallback cb) {
+    auto it = std::find(g_occludedGeomObservers.begin(), g_occludedGeomObservers.end(), cb);
+    if (it != g_occludedGeomObservers.end()) g_occludedGeomObservers.erase(it);
 }
 
 // ============================================================
@@ -1001,6 +1017,11 @@ static void drainPendingDisplays() {
                 cb(g_visCallbackNodes.data(), g_visCallbackBounds.data(),
                    (int)g_visCallbackNodes.size());
         }
+        // Fast path = zero occluders -> nothing is occluded. Still fire the occluded
+        // callback (empty set) so the consumer's freshness signal stays accurate
+        // ("a drain ran this frame, it occluded nothing").
+        for (const auto cb : g_occludedGeomObservers)
+            cb(nullptr, nullptr, 0);
         ScopedUsAccumulator tt(g_stats.drainDisplayUs);
         for (const auto& p : g_pendingDisplays) {
             p.shape->vTable.asAVObject->display(p.shape, p.camera);
@@ -1078,6 +1099,31 @@ static void drainPendingDisplays() {
         for (const auto cb : g_visibleGeomObservers)
             cb(g_visCallbackNodes.data(), g_visCallbackBounds.data(),
                (int)g_visCallbackNodes.size());
+    }
+
+    // Fire occluded-geom callback: the exact complement - nodes the engine will NOT
+    // draw because MSOC proved them occluded this frame (fresh Occluded or the
+    // temporal-cache CachedOccluded). A consumer subtracts these from its own
+    // deterministic visible set. Fired even when empty so freshness stays accurate.
+    if (!g_occludedGeomObservers.empty()) {
+        g_occCallbackNodes.clear();
+        g_occCallbackBounds.clear();
+        g_occCallbackNodes.reserve(n);
+        g_occCallbackBounds.reserve(n * 4);
+        for (size_t i = 0; i < n; ++i) {
+            const auto& s = g_drainSlots[i];
+            if (s.verdict != DrainVerdict::Occluded &&
+                s.verdict != DrainVerdict::CachedOccluded) continue;
+            const auto& p = g_pendingDisplays[i];
+            g_occCallbackNodes.push_back(p.shape);
+            g_occCallbackBounds.push_back(p.shape->worldBoundOrigin.x);
+            g_occCallbackBounds.push_back(p.shape->worldBoundOrigin.y);
+            g_occCallbackBounds.push_back(p.shape->worldBoundOrigin.z);
+            g_occCallbackBounds.push_back(p.shape->worldBoundRadius);
+        }
+        for (const auto cb : g_occludedGeomObservers)
+            cb(g_occCallbackNodes.data(), g_occCallbackBounds.data(),
+               (int)g_occCallbackNodes.size());
     }
 
     // Shared handler for OCCLUDED verdicts (fresh + cached paths).

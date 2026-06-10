@@ -37,6 +37,18 @@ extern "C" __declspec(dllexport) void __cdecl mwse_unregisterVisibleGeomCallback
     msoc::patch::occlusion::unregisterVisibleGeomCallback(reinterpret_cast<Typed>(cb));
 }
 
+extern "C" __declspec(dllexport) void __cdecl mwse_registerOccludedGeomCallback(
+    void(__cdecl* cb)(void* const*, const float*, int)) {
+    using Typed = msoc::patch::occlusion::VisibleGeomCallback;
+    msoc::patch::occlusion::registerOccludedGeomCallback(reinterpret_cast<Typed>(cb));
+}
+
+extern "C" __declspec(dllexport) void __cdecl mwse_unregisterOccludedGeomCallback(
+    void(__cdecl* cb)(void* const*, const float*, int)) {
+    using Typed = msoc::patch::occlusion::VisibleGeomCallback;
+    msoc::patch::occlusion::unregisterOccludedGeomCallback(reinterpret_cast<Typed>(cb));
+}
+
 // Mask query exports. Returns MWSE_OCC_* codes (0=Visible, 1=Occluded,
 // 2=ViewCulled, 3=NotReady) - frozen ABI independent of Intel's enum.
 // Gate with mwse_isOcclusionMaskReady() if unsure about timing.

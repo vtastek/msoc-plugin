@@ -45,6 +45,14 @@ using VisibleGeomCallback = void(__cdecl*)(void* const* shapes,
 void registerVisibleGeomCallback(VisibleGeomCallback cb);
 void unregisterVisibleGeomCallback(VisibleGeomCallback cb);
 
+// Complement of the visible-geom callback: receives exactly the nodes whose verdict
+// IS Occluded or CachedOccluded this frame (same parallel-array layout, same render-
+// thread timing, fired right before display()). Lets a consumer SUBTRACT the engine's
+// positive occlusion verdict from its own deterministic set without inheriting the
+// "absent == culled" hazard of the visible set. Reuses VisibleGeomCallback's signature.
+void registerOccludedGeomCallback(VisibleGeomCallback cb);
+void unregisterOccludedGeomCallback(VisibleGeomCallback cb);
+
 // Mask query API. Result codes are frozen ABI - values match the
 // mwse_testOcclusion* C exports below.
 enum MaskQueryResult {
@@ -139,6 +147,10 @@ extern "C" __declspec(dllexport) void __cdecl mwse_unregisterLightObservedCallba
 extern "C" __declspec(dllexport) void __cdecl mwse_registerVisibleGeomCallback(void(__cdecl* cb)(void* const*, const float*, int));
 
 extern "C" __declspec(dllexport) void __cdecl mwse_unregisterVisibleGeomCallback(void(__cdecl* cb)(void* const*, const float*, int));
+
+extern "C" __declspec(dllexport) void __cdecl mwse_registerOccludedGeomCallback(void(__cdecl* cb)(void* const*, const float*, int));
+
+extern "C" __declspec(dllexport) void __cdecl mwse_unregisterOccludedGeomCallback(void(__cdecl* cb)(void* const*, const float*, int));
 
 // MSOC mask query exports. Return values match
 // msoc::patch::occlusion::MaskQueryResult:
