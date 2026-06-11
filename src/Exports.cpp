@@ -50,8 +50,9 @@ extern "C" __declspec(dllexport) void __cdecl mwse_unregisterOccludedGeomCallbac
 }
 
 // Stage 2 early-classify trigger. Forwards the world camera (NI::Camera* as void*).
-extern "C" __declspec(dllexport) void __cdecl mwse_classifyMainSceneNow(void* camera) {
-    msoc::patch::occlusion::classifyMainSceneNow(camera);
+// Returns the classify status code (0 = classified; non-zero = guard that declined).
+extern "C" __declspec(dllexport) int __cdecl mwse_classifyMainSceneNow(void* camera) {
+    return msoc::patch::occlusion::classifyMainSceneNow(camera);
 }
 
 // Mask query exports. Returns MWSE_OCC_* codes (0=Visible, 1=Occluded,

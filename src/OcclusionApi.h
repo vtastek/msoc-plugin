@@ -61,7 +61,9 @@ void unregisterOccludedGeomCallback(VisibleGeomCallback cb);
 // world camera (NI::Camera*, passed as void* across the ABI). No-ops safely (the
 // in-engine classify path runs as before) until the plugin has confirmed the render
 // root and the scene is MSOC-enabled. Idempotent within a scene (second call no-ops).
-void classifyMainSceneNow(void* camera);
+// Returns a status code (0 = classified; non-zero = which guard declined) so the
+// caller can diagnose why the early path didn't engage. See the impl for the codes.
+int classifyMainSceneNow(void* camera);
 
 // Mask query API. Result codes are frozen ABI - values match the
 // mwse_testOcclusion* C exports below.
@@ -164,7 +166,8 @@ extern "C" __declspec(dllexport) void __cdecl mwse_unregisterOccludedGeomCallbac
 
 // Stage 2 early-classify trigger. Pass the world camera (NI::Camera* as void*). See
 // classifyMainSceneNow above. Safe no-op on an unverified root / disabled scene.
-extern "C" __declspec(dllexport) void __cdecl mwse_classifyMainSceneNow(void* camera);
+// Returns 0 if it classified, else a non-zero guard code (diagnostic).
+extern "C" __declspec(dllexport) int __cdecl mwse_classifyMainSceneNow(void* camera);
 
 // MSOC mask query exports. Return values match
 // msoc::patch::occlusion::MaskQueryResult:

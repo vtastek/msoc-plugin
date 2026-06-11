@@ -1238,16 +1238,19 @@ static void displaySurvivors() {
 //   g_classifiedEarly               -> set by that early pass; the engine's natural
 //                                      main-camera CullShow then takes the display-only
 //                                      (Mode B) branch instead of re-classifying.
-//   g_topLevelRootVerified          -> proven (on the engine's own top-level call) that
-//                                      the render root the engine traverses IS
-//                                      DataHandler::worldObjectRoot, so the early pass
-//                                      can re-resolve it non-stale. Until proven, the
-//                                      early pass no-ops and the in-detour path (Mode A,
-//                                      today's behaviour) runs - safe degradation.
+//   g_topLevelRoot                  -> the EXACT NiAVObject* the engine passes to its
+//                                      top-level world-camera CullShow (captured on the
+//                                      engine's own call). It is NOT worldObjectRoot - it
+//                                      is an ancestor that contains it. The early pass
+//                                      traverses this captured root, validated each frame
+//                                      against the fresh worldObjectRoot parent chain so a
+//                                      worldspace change (root freed) is caught without
+//                                      ever dereferencing a stale pointer. Null until the
+//                                      engine renders once -> early pass no-ops (Mode A).
 enum class TopLevelPhase { Normal, ClassifyOnly };
-static TopLevelPhase g_topLevelPhase     = TopLevelPhase::Normal;
-static bool          g_classifiedEarly   = false;
-static bool          g_topLevelRootVerified = false;
+static TopLevelPhase g_topLevelPhase   = TopLevelPhase::Normal;
+static bool          g_classifiedEarly = false;
+static NI::AVObject* g_topLevelRoot    = nullptr;
 
 // Phase 2 tail shared by the in-detour path (Mode A) and the engine's display-only
 // pass (Mode B): display the survivors, publish the completed mask as the snapshot,
@@ -1370,6 +1373,12 @@ static void __fastcall CullShow_detour(NI::AVObject* self, void* edx, NI::Camera
             ++g_diag.mainCamCullShowAttemptsThisScene;
         }
         if (camera == mainCamera && !inMenuMode && !alreadyBuiltThisScene) {
+            // Capture the engine's ACTUAL top-level render root (an ancestor of
+            // worldObjectRoot - NOT worldObjectRoot itself) so the early pass can
+            // traverse exactly what the engine traverses. Only on the engine's own
+            // call: in classify-only we PASS g_topLevelRoot in, so self would just
+            // echo it back.
+            if (!classifyOnly) g_topLevelRoot = self;
             if (g_classifiedEarly && !classifyOnly) {
                 // Stage 2 Mode B: mwse_classifyMainSceneNow already built the mask +
                 // verdicts + callbacks at BeginScene(0). This natural engine pass only
@@ -1399,14 +1408,6 @@ static void __fastcall CullShow_detour(NI::AVObject* self, void* edx, NI::Camera
                         // Stored only on active frames so a disabled-
                         // scene span doesn't spuriously "change cell".
                         activeCell = dh->currentCell;
-                        // On the engine's OWN top-level call (not our classify-only
-                        // re-entry, where self is worldObjectRoot by construction),
-                        // confirm the render root the engine traverses is
-                        // worldObjectRoot. Once proven, mwse_classifyMainSceneNow can
-                        // re-resolve it fresh each frame and run the classify early.
-                        if (!classifyOnly) {
-                            g_topLevelRootVerified = (self == dh->worldObjectRoot);
-                        }
                     } else {
                         ++g_stats.skippedSceneGate;
                     }
@@ -1726,32 +1727,55 @@ static void __cdecl renderMainScene_wrapper() {
 // scene-0 CullShow then displays the survivors (Mode B). Safe no-op (the in-detour
 // Mode A path runs, today's behaviour) until any guard fails - in particular until the
 // engine has confirmed worldObjectRoot is the render root it traverses.
-void classifyMainSceneNow(void* cameraPtr) {
-    if (g_msocActive) return;                          // a build is already in progress
-    if (!g_inRenderMainScene) return;                  // engine not in its main scene yet -> Mode A
-    if (!g_topLevelRootVerified) return;               // no engine-confirmed worldObjectRoot yet
-    if (g_classifiedEarly) return;                     // already classified this scene
-    if (g_diag.isTopLevelFiresThisScene > 0) return;   // engine already handled this scene
+// Returns a status code (also the ABI: see mwse_classifyMainSceneNow) so the caller
+// can see WHY it declined - the early-classify timing/root assumptions degrade
+// silently otherwise. 0 = classified OK; non-zero = the guard that rejected.
+//   1 g_msocActive  2 !inRenderMainScene  3 noRootCaptured  4 alreadyClassified
+//   5 sceneAlreadyHandled  6 noMainCamera  7 menuMode  8 wrongCamera  9 noDataHandler
+//   10 detourDeclined (scene gate: g_classifiedEarly still false after the call)
+//   11 staleRoot (captured root no longer an ancestor of worldObjectRoot)
+int classifyMainSceneNow(void* cameraPtr) {
+    if (g_msocActive) return 1;                          // a build is already in progress
+    if (!g_inRenderMainScene) return 2;                  // engine not in its main scene yet -> Mode A
+    if (!g_topLevelRoot) return 3;                       // engine hasn't rendered once yet (no capture)
+    if (g_classifiedEarly) return 4;                     // already classified this scene
+    if (g_diag.isTopLevelFiresThisScene > 0) return 5;   // engine already handled this scene
 
     auto wc = TES3::WorldController::get();
     NI::Camera* mainCamera = wc ? wc->worldCamera.cameraData.camera.get() : nullptr;
-    if (!mainCamera) return;
-    if (wc->flagMenuMode) return;
+    if (!mainCamera) return 6;
+    if (wc->flagMenuMode) return 7;
     // Caller may pass the world camera (validated) or nullptr (we resolve it). A
     // non-null mismatch means it's not the world camera - bail.
     auto* camera = static_cast<NI::Camera*>(cameraPtr);
-    if (camera && camera != mainCamera) return;
+    if (camera && camera != mainCamera) return 8;
     camera = mainCamera;
 
     auto dh = TES3::DataHandler::get();
-    if (!dh || !dh->worldObjectRoot) return;
+    if (!dh || !dh->worldObjectRoot) return 9;
 
-    // Drive the detour's top-level build+classify on the world root, with display +
-    // snapshot swap deferred (ClassifyOnly). The detour re-gates (scene enabled, cell
-    // wipe, etc.) and sets g_classifiedEarly on success.
+    // Staleness guard: confirm the captured root is still the live ancestor of
+    // worldObjectRoot. Walk the FRESH worldObjectRoot parent chain (DataHandler is
+    // always current) and pointer-compare each to g_topLevelRoot - we NEVER
+    // dereference g_topLevelRoot, so a freed capture (worldspace change) is caught
+    // without a crash; the engine's next Mode-A pass re-captures the new root.
+    {
+        NI::AVObject* p = dh->worldObjectRoot;
+        bool stillUnderRoot = false;
+        for (int i = 0; i < 32 && p; ++i) {
+            if (p == g_topLevelRoot) { stillUnderRoot = true; break; }
+            p = p->parentNode;
+        }
+        if (!stillUnderRoot) return 11;   // stale capture; Mode A re-captures this frame
+    }
+
+    // Drive the detour's top-level build+classify on the engine's real render root,
+    // with display + snapshot swap deferred (ClassifyOnly). The detour re-gates (scene
+    // enabled, cell wipe, etc.) and sets g_classifiedEarly on success.
     g_topLevelPhase = TopLevelPhase::ClassifyOnly;
-    CullShow_detour(dh->worldObjectRoot, nullptr, camera);
+    CullShow_detour(g_topLevelRoot, nullptr, camera);
     g_topLevelPhase = TopLevelPhase::Normal;  // belt-and-suspenders (the detour consumes it)
+    return g_classifiedEarly ? 0 : 10;
 }
 
 
