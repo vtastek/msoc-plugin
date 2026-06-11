@@ -53,6 +53,16 @@ void unregisterVisibleGeomCallback(VisibleGeomCallback cb);
 void registerOccludedGeomCallback(VisibleGeomCallback cb);
 void unregisterOccludedGeomCallback(VisibleGeomCallback cb);
 
+// Stage 2 (early classify). Run the main world-camera occlusion classify NOW - build
+// the mask, fire the visible/occluded callbacks - so a consumer that calls this at the
+// START of the frame (before the engine's own renderMainScene CullShow) gets the
+// current-frame verdicts in time for its own depth/cull work. Display is NOT done here;
+// the engine's natural scene-0 CullShow displays the survivors. `camera` must be the
+// world camera (NI::Camera*, passed as void* across the ABI). No-ops safely (the
+// in-engine classify path runs as before) until the plugin has confirmed the render
+// root and the scene is MSOC-enabled. Idempotent within a scene (second call no-ops).
+void classifyMainSceneNow(void* camera);
+
 // Mask query API. Result codes are frozen ABI - values match the
 // mwse_testOcclusion* C exports below.
 enum MaskQueryResult {
@@ -151,6 +161,10 @@ extern "C" __declspec(dllexport) void __cdecl mwse_unregisterVisibleGeomCallback
 extern "C" __declspec(dllexport) void __cdecl mwse_registerOccludedGeomCallback(void(__cdecl* cb)(void* const*, const float*, int));
 
 extern "C" __declspec(dllexport) void __cdecl mwse_unregisterOccludedGeomCallback(void(__cdecl* cb)(void* const*, const float*, int));
+
+// Stage 2 early-classify trigger. Pass the world camera (NI::Camera* as void*). See
+// classifyMainSceneNow above. Safe no-op on an unverified root / disabled scene.
+extern "C" __declspec(dllexport) void __cdecl mwse_classifyMainSceneNow(void* camera);
 
 // MSOC mask query exports. Return values match
 // msoc::patch::occlusion::MaskQueryResult:

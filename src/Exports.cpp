@@ -49,6 +49,11 @@ extern "C" __declspec(dllexport) void __cdecl mwse_unregisterOccludedGeomCallbac
     msoc::patch::occlusion::unregisterOccludedGeomCallback(reinterpret_cast<Typed>(cb));
 }
 
+// Stage 2 early-classify trigger. Forwards the world camera (NI::Camera* as void*).
+extern "C" __declspec(dllexport) void __cdecl mwse_classifyMainSceneNow(void* camera) {
+    msoc::patch::occlusion::classifyMainSceneNow(camera);
+}
+
 // Mask query exports. Returns MWSE_OCC_* codes (0=Visible, 1=Occluded,
 // 2=ViewCulled, 3=NotReady) - frozen ABI independent of Intel's enum.
 // Gate with mwse_isOcclusionMaskReady() if unsure about timing.

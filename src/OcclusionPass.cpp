@@ -984,28 +984,34 @@ static void classifyDrainRange(size_t lo, size_t hi) {
 // 	}
 // }
 
-// Drain the deferred-display queue. Re-tests each entry against the
-// now-complete depth buffer and displays the visible ones. Must run
-// before g_msocActive clears so counters land in this frame's log.
-//
-// Two-phase: classifyDrainRange does read-only verdict computation;
-// the loop below applies all writes (counters, cache, tints,
-// display()). Bit-exact counter parity with the pre-refactor serial
-// loop is the acceptance criterion.
-static void drainPendingDisplays() {
+// Latched by classifyPendingDisplays() for displaySurvivors(): the zero-occluder
+// shortcut (no TestRect ran, every leaf is Visible). Read only by displaySurvivors,
+// written every frame by classifyPendingDisplays before it - no reset needed.
+static bool g_drainFastPath = false;
+
+// Phase 1 of the deferred-display drain: classify every pending leaf against the
+// now-complete depth buffer (into g_drainSlots) and fire the visible/occluded
+// observer callbacks. Read + verdict computation only - NO display() calls. Pairs
+// with displaySurvivors() (phase 2). Split out of the old monolithic
+// drainPendingDisplays so classify and display are separable: the substrate for
+// running classify EARLY (mwse_classifyMainSceneNow) while the engine's natural
+// CullShow does display-only. Must run before g_msocActive clears so counters land
+// in this frame's log.
+static void classifyPendingDisplays() {
     ScopedUsAccumulator t(g_stats.drainPhaseTimeUs);
+    const size_t n = g_pendingDisplays.size();
     // Fast path: zero occluders this frame -> depth buffer is cleared
-    // -> every TestRect would return VISIBLE. Skip the loop. Aggregate-
-    // terrain submissions count as occluders too - 40k hill triangles
-    // can still cull deferred leaves.
-    if (g_stats.rasterizedAsOccluder == 0 && g_stats.aggregateTerrainLands == 0) {
+    // -> every TestRect would return VISIBLE. Skip the classify loop.
+    // Aggregate-terrain submissions count as occluders too - 40k hill
+    // triangles can still cull deferred leaves.
+    g_drainFastPath = (g_stats.rasterizedAsOccluder == 0 && g_stats.aggregateTerrainLands == 0);
+    if (g_drainFastPath) {
         if (!g_visibleGeomObservers.empty()) {
-            const size_t nFast = g_pendingDisplays.size();
             g_visCallbackNodes.clear();
             g_visCallbackBounds.clear();
-            g_visCallbackNodes.reserve(nFast);
-            g_visCallbackBounds.reserve(nFast * 4);
-            for (size_t i = 0; i < nFast; ++i) {
+            g_visCallbackNodes.reserve(n);
+            g_visCallbackBounds.reserve(n * 4);
+            for (size_t i = 0; i < n; ++i) {
                 const auto& p = g_pendingDisplays[i];
                 g_visCallbackNodes.push_back(p.shape);
                 g_visCallbackBounds.push_back(p.shape->worldBoundOrigin.x);
@@ -1022,15 +1028,9 @@ static void drainPendingDisplays() {
         // ("a drain ran this frame, it occluded nothing").
         for (const auto cb : g_occludedGeomObservers)
             cb(nullptr, nullptr, 0);
-        ScopedUsAccumulator tt(g_stats.drainDisplayUs);
-        for (const auto& p : g_pendingDisplays) {
-            p.shape->vTable.asAVObject->display(p.shape, p.camera);
-        }
-        g_pendingDisplays.clear();
         return;
     }
 
-    const size_t n = g_pendingDisplays.size();
 
     // Parallel drain DISABLED. Only the serial classify path
     // is active. The worker-pool gate, dispatch, and done-barrier are
@@ -1126,6 +1126,27 @@ static void drainPendingDisplays() {
                (int)g_occCallbackNodes.size());
     }
 
+}
+
+// Phase 2 of the deferred-display drain: display the survivors. Reads the verdicts
+// classifyPendingDisplays() wrote into g_drainSlots, applies all writes (counters,
+// temporal cache, debug tints, display()), and clears g_pendingDisplays.
+// g_drainFastPath shortcuts to displaying everything (zero-occluder frame, no
+// verdicts computed). Bit-exact counter parity with the pre-split serial loop is
+// the acceptance criterion.
+static void displaySurvivors() {
+    ScopedUsAccumulator t(g_stats.drainPhaseTimeUs);
+    if (g_drainFastPath) {
+        ScopedUsAccumulator tt(g_stats.drainDisplayUs);
+        for (const auto& p : g_pendingDisplays) {
+            p.shape->vTable.asAVObject->display(p.shape, p.camera);
+        }
+        g_pendingDisplays.clear();
+        return;
+    }
+
+    const size_t n = g_pendingDisplays.size();
+
     // Shared handler for OCCLUDED verdicts (fresh + cached paths).
     auto handleOccluded = [&](const PendingDisplay& p) {
         if (g_frame.tintOccluded) {
@@ -1207,6 +1228,108 @@ static void drainPendingDisplays() {
 // CullShow detour & frame lifecycle
 // ============================================================
 
+// Stage 2 (early-classify split). The world-camera classify can run EARLY
+// (mwse_classifyMainSceneNow, at MGE-XE's BeginScene(0)) so the current-frame
+// occlusion verdicts + callbacks are ready for MGE's depth pre-pass, while the
+// engine's natural scene-0 CullShow does display-only.
+//
+//   g_topLevelPhase = ClassifyOnly  -> the next detour entry builds the mask +
+//                                      classifies but DEFERS display + snapshot swap.
+//   g_classifiedEarly               -> set by that early pass; the engine's natural
+//                                      main-camera CullShow then takes the display-only
+//                                      (Mode B) branch instead of re-classifying.
+//   g_topLevelRootVerified          -> proven (on the engine's own top-level call) that
+//                                      the render root the engine traverses IS
+//                                      DataHandler::worldObjectRoot, so the early pass
+//                                      can re-resolve it non-stale. Until proven, the
+//                                      early pass no-ops and the in-detour path (Mode A,
+//                                      today's behaviour) runs - safe degradation.
+enum class TopLevelPhase { Normal, ClassifyOnly };
+static TopLevelPhase g_topLevelPhase     = TopLevelPhase::Normal;
+static bool          g_classifiedEarly   = false;
+static bool          g_topLevelRootVerified = false;
+
+// Phase 2 tail shared by the in-detour path (Mode A) and the engine's display-only
+// pass (Mode B): display the survivors, publish the completed mask as the snapshot,
+// drop g_msocActive, and roll the per-frame stats/EMAs. The Flush + SuspendThreads
+// that retire rasterisation happen BEFORE this (in the build), so by here the
+// threadpool is parked and the mask is complete.
+static void finishTopLevelDisplay() {
+    displaySurvivors();
+    // Snapshot swap - hands this frame's completed mask to
+    // external consumers and rotates the ex-prev buffer in as
+    // next frame's write target. After:
+    //   g_msoc_prev = completed mask (external reads)
+    //   g_msoc      = stale, will be cleared next frame
+    // Freshness tick guards against culling against a frozen
+    // mask during pauses / loading / alt-tab.
+    std::swap(g_msoc, g_msoc_prev);
+    // CRITICAL: CullingThreadpool caches the target buffer at
+    // init via SetBuffer; it does NOT follow g_msoc. Without
+    // this re-point, the threadpool keeps rasterising into the
+    // init-time buffer and the snapshot ends up empty every
+    // other frame.
+    if (g_threadpool) {
+        g_threadpool->SetBuffer(g_msoc);
+    }
+    std::memcpy(g_snapshot.worldToClip, g_worldToClip, sizeof(g_worldToClip));
+    g_snapshot.ndcRadiusX = g_ndcRadiusX;
+    g_snapshot.ndcRadiusY = g_ndcRadiusY;
+    g_snapshot.wGradMag = g_wGradMag;
+    g_snapshot.tickMs = GetTickCount64();
+
+    g_maskReady = true;
+    g_msocActive = false;
+    // Lifetime peaks survive across frames so single outliers
+    // show up in the next periodic log.
+    if (g_diag.wakeThreadsTimeUs > g_diag.maxWakeThreadsUsSession) {
+        g_diag.maxWakeThreadsUsSession = g_diag.wakeThreadsTimeUs;
+    }
+    if (g_diag.maxCallDepthThisFrame > g_diag.maxCallDepthSession) {
+        g_diag.maxCallDepthSession = g_diag.maxCallDepthThisFrame;
+    }
+
+    // EMAs for next frame's predictive-skip gate. Samples are
+    // MSOC-only - including non-MSOC work would have the gate
+    // trigger on vanilla render slowness.
+    g_budget.rasterizeEmaUs = emaUpdate(g_budget.rasterizeEmaUs, g_stats.rasterizeTimeUs);
+    g_budget.classifyEmaUs = emaUpdate(g_budget.classifyEmaUs, g_stats.classifyUs);
+    g_budget.rasterizeBudgetTripsSession += g_budget.rasterizeBudgetTrips;
+    g_budget.classifyBudgetTripsSession += g_budget.classifyBudgetTrips;
+    g_lastStage = 13;
+    // Publish frame-end timestamp for the watchdog. If the next
+    // frame freezes mid-body, MSOC.forensics.txt shows
+    // sinceFrameEndMs growing - freeze is inside MSOC. If it
+    // stays near 250ms during a freeze, the freeze is upstream.
+    const auto frameEndNowUs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now()
+                .time_since_epoch())
+            .count());
+    g_lastFrameEndTimeMs.store(frameEndNowUs / 1000,
+                               std::memory_order_relaxed);
+    // Accumulate frame-to-frame delta into the per-window window
+    // so the log emission can publish an average FPS. Skip the
+    // first frame (no prior sample) to avoid a giant first delta.
+    // Gated on the log channels for symmetry with the rest of
+    // the diagnostic surface; first window after a mid-session
+    // toggle reports avgFrameUs=0 until samples accumulate.
+    if (g_frame.logEnabled) {
+        if (g_prevFrameEndUs != 0) {
+            g_diag.lastFrameDeltaUs = frameEndNowUs - g_prevFrameEndUs;
+            g_diag.windowFrameTimeUs += g_diag.lastFrameDeltaUs;
+            ++g_diag.windowFrameCount;
+        }
+        g_prevFrameEndUs = frameEndNowUs;
+    } else {
+        // Reset so a flip-on later doesn't fold in a stale delta
+        // spanning the off-period.
+        g_prevFrameEndUs = 0;
+    }
+
+    emitPerFrameStatsLine();
+}
+
 // Function-level detour at NiAVObject::CullShow (0x6EB480). All 7
 // direct engine callers (NiNode::Display, 4x NiBSPNode quadrants,
 // NiSwitchNode::Display, NiCamera::Click) land here. Top-level entry
@@ -1215,7 +1338,12 @@ static void drainPendingDisplays() {
 static void __fastcall CullShow_detour(NI::AVObject* self, void* edx, NI::Camera* camera) {
     CallDepthGuard depthGuard;
     bool isTopLevel = false;
+    bool isDisplayOnly = false;
     TES3::Cell* activeCell = nullptr;
+    // Consume the early-classify request immediately so recursive descents (which
+    // re-enter this detour) see Normal, never ClassifyOnly.
+    const bool classifyOnly = (g_topLevelPhase == TopLevelPhase::ClassifyOnly);
+    g_topLevelPhase = TopLevelPhase::Normal;
     if (!g_msocActive && g_inRenderMainScene) {
         auto wc = TES3::WorldController::get();
         NI::Camera* mainCamera = wc ? wc->worldCamera.cameraData.camera.get() : nullptr;
@@ -1242,38 +1370,68 @@ static void __fastcall CullShow_detour(NI::AVObject* self, void* edx, NI::Camera
             ++g_diag.mainCamCullShowAttemptsThisScene;
         }
         if (camera == mainCamera && !inMenuMode && !alreadyBuiltThisScene) {
-            // dh null on main menu / load screen - no scene to cull.
-            auto dh = TES3::DataHandler::get();
-            if (dh) {
-                const bool isInterior = dh->currentCell && dh->currentCell->getIsInterior();
-                // EnableMSOC is the master runtime gate. Reconcile
-                // resource state first: a fresh toggle-on allocates
-                // g_msoc + threadpool now; toggle-off tears them
-                // down (joins workers, frees ~57MB). Returns false
-                // on alloc failure -> vanilla cullShowBody this frame.
-                const bool resourcesLive = ensureMSOCResourcesMatchConfig();
-                const bool sceneEnabled = resourcesLive && (isInterior
-                                                                ? Configuration::OcclusionEnableInterior
-                                                                : Configuration::OcclusionEnableExterior);
-                if (sceneEnabled) {
-                    isTopLevel = true;
-                    // Resolve every hot-path Configuration knob once per
-                    // top-level frame; inner loops stay branch-free on
-                    // isInterior and immune to a mid-frame configure().
-                    g_frame.snapshot(isInterior);
-                    g_worldLandscapeRoot = dh->worldLandscapeRoot;
-                    // Stored only on active frames so a disabled-
-                    // scene span doesn't spuriously "change cell".
-                    activeCell = dh->currentCell;
-                } else {
-                    ++g_stats.skippedSceneGate;
+            if (g_classifiedEarly && !classifyOnly) {
+                // Stage 2 Mode B: mwse_classifyMainSceneNow already built the mask +
+                // verdicts + callbacks at BeginScene(0). This natural engine pass only
+                // displays the survivors (finishTopLevelDisplay), below.
+                isDisplayOnly = true;
+            } else {
+                // dh null on main menu / load screen - no scene to cull.
+                auto dh = TES3::DataHandler::get();
+                if (dh) {
+                    const bool isInterior = dh->currentCell && dh->currentCell->getIsInterior();
+                    // EnableMSOC is the master runtime gate. Reconcile
+                    // resource state first: a fresh toggle-on allocates
+                    // g_msoc + threadpool now; toggle-off tears them
+                    // down (joins workers, frees ~57MB). Returns false
+                    // on alloc failure -> vanilla cullShowBody this frame.
+                    const bool resourcesLive = ensureMSOCResourcesMatchConfig();
+                    const bool sceneEnabled = resourcesLive && (isInterior
+                                                                    ? Configuration::OcclusionEnableInterior
+                                                                    : Configuration::OcclusionEnableExterior);
+                    if (sceneEnabled) {
+                        isTopLevel = true;
+                        // Resolve every hot-path Configuration knob once per
+                        // top-level frame; inner loops stay branch-free on
+                        // isInterior and immune to a mid-frame configure().
+                        g_frame.snapshot(isInterior);
+                        g_worldLandscapeRoot = dh->worldLandscapeRoot;
+                        // Stored only on active frames so a disabled-
+                        // scene span doesn't spuriously "change cell".
+                        activeCell = dh->currentCell;
+                        // On the engine's OWN top-level call (not our classify-only
+                        // re-entry, where self is worldObjectRoot by construction),
+                        // confirm the render root the engine traverses is
+                        // worldObjectRoot. Once proven, mwse_classifyMainSceneNow can
+                        // re-resolve it fresh each frame and run the classify early.
+                        if (!classifyOnly) {
+                            g_topLevelRootVerified = (self == dh->worldObjectRoot);
+                        }
+                    } else {
+                        ++g_stats.skippedSceneGate;
+                    }
                 }
             }
         }
     }
 
-    if (isTopLevel) {
+    if (isDisplayOnly) {
+        // Mode B: the early pass owns the build/classify + the per-frame stat resets
+        // and ++g_frameCounter; this scene-0 pass only displays + swaps. Count it as
+        // the scene's top-level fire so any later main-camera pass falls through to
+        // the vanilla body (matches Mode A's multi-pass guard).
         ++g_diag.isTopLevelFiresThisScene;
+        finishTopLevelDisplay();
+        return;
+    }
+
+    if (isTopLevel) {
+        // The early classify-only pass must NOT count as the scene's top-level fire,
+        // or the engine's natural pass would see alreadyBuiltThisScene and skip Mode B.
+        if (!classifyOnly) ++g_diag.isTopLevelFiresThisScene;
+        // Defensive: drop any leaves a prior frame deferred but never displayed (e.g.
+        // a menu popped between an early classify and the engine's display pass).
+        g_pendingDisplays.clear();
         g_lastStage = 1;
         // Latch async mode once per frame so a mid-frame Lua toggle
         // can't split submissions between threadpool and direct MOC.
@@ -1463,6 +1621,14 @@ static void __fastcall CullShow_detour(NI::AVObject* self, void* edx, NI::Camera
         }
     }
 
+    if (classifyOnly && !isTopLevel) {
+        // Early classify requested but the scene gate said no (MSOC disabled this
+        // scene, or no DataHandler). g_msocActive is false here, so falling into
+        // cullShowBody would vanilla-display the whole world at BeginScene(0). Bail
+        // and let the engine's natural pass classify normally (Mode A).
+        return;
+    }
+
     g_lastStage = 9;
     cullShowBody(self, edx, camera);
 
@@ -1480,86 +1646,32 @@ static void __fastcall CullShow_detour(NI::AVObject* self, void* edx, NI::Camera
             ScopedUsAccumulator t(g_diag.asyncFlushTimeUs);
             g_threadpool->Flush();
         }
-        g_lastStage = 11;
-        drainPendingDisplays();
-        // Snapshot swap - hands this frame's completed mask to
-        // external consumers and rotates the ex-prev buffer in as
-        // next frame's write target. After:
-        //   g_msoc_prev = completed mask (external reads)
-        //   g_msoc      = stale, will be cleared next frame
-        // Freshness tick guards against culling against a frozen
-        // mask during pauses / loading / alt-tab.
-        std::swap(g_msoc, g_msoc_prev);
-        // CRITICAL: CullingThreadpool caches the target buffer at
-        // init via SetBuffer; it does NOT follow g_msoc. Without
-        // this re-point, the threadpool keeps rasterising into the
-        // init-time buffer and the snapshot ends up empty every
-        // other frame.
-        if (g_threadpool) {
-            g_threadpool->SetBuffer(g_msoc);
-        }
-        std::memcpy(g_snapshot.worldToClip, g_worldToClip, sizeof(g_worldToClip));
-        g_snapshot.ndcRadiusX = g_ndcRadiusX;
-        g_snapshot.ndcRadiusY = g_ndcRadiusY;
-        g_snapshot.wGradMag = g_wGradMag;
-        g_snapshot.tickMs = GetTickCount64();
-
-        g_maskReady = true;
+        // Suspend the workers here (right after the Flush) rather than after the
+        // display/swap, so the threadpool is always parked at the end of the BUILD -
+        // whether this frame also displays (Mode A) or defers display to the engine's
+        // pass (Stage 2 classify-only). Avoids leaving workers spinning across the
+        // early-classify -> display gap. TestRect (classify, below) is CPU-only on
+        // g_msoc and needs no workers.
         if (g_asyncThisFrame) {
             g_lastStage = 12;
-            // Workers back to low-overhead sleep until next frame.
             g_threadpool->SuspendThreads();
             g_asyncThisFrame = false;
         }
-        g_msocActive = false;
-        // Lifetime peaks survive across frames so single outliers
-        // show up in the next periodic log.
-        if (g_diag.wakeThreadsTimeUs > g_diag.maxWakeThreadsUsSession) {
-            g_diag.maxWakeThreadsUsSession = g_diag.wakeThreadsTimeUs;
-        }
-        if (g_diag.maxCallDepthThisFrame > g_diag.maxCallDepthSession) {
-            g_diag.maxCallDepthSession = g_diag.maxCallDepthThisFrame;
+        g_lastStage = 11;
+        // Phase 1: classify (verdicts + observer callbacks). NO display() yet.
+        classifyPendingDisplays();
+
+        if (classifyOnly) {
+            // Stage 2 early classify: mask built, verdicts + callbacks fired at
+            // BeginScene(0). Drop g_msocActive so the engine's natural main-camera
+            // CullShow enters the gate and takes Mode B (display + snapshot swap).
+            g_msocActive = false;
+            g_classifiedEarly = true;
+            return;
         }
 
-        // EMAs for next frame's predictive-skip gate. Samples are
-        // MSOC-only - including non-MSOC work would have the gate
-        // trigger on vanilla render slowness.
-        g_budget.rasterizeEmaUs = emaUpdate(g_budget.rasterizeEmaUs, g_stats.rasterizeTimeUs);
-        g_budget.classifyEmaUs = emaUpdate(g_budget.classifyEmaUs, g_stats.classifyUs);
-        g_budget.rasterizeBudgetTripsSession += g_budget.rasterizeBudgetTrips;
-        g_budget.classifyBudgetTripsSession += g_budget.classifyBudgetTrips;
-        g_lastStage = 13;
-        // Publish frame-end timestamp for the watchdog. If the next
-        // frame freezes mid-body, MSOC.forensics.txt shows
-        // sinceFrameEndMs growing - freeze is inside MSOC. If it
-        // stays near 250ms during a freeze, the freeze is upstream.
-        const auto frameEndNowUs = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now()
-                    .time_since_epoch())
-                .count());
-        g_lastFrameEndTimeMs.store(frameEndNowUs / 1000,
-                                   std::memory_order_relaxed);
-        // Accumulate frame-to-frame delta into the per-window window
-        // so the log emission can publish an average FPS. Skip the
-        // first frame (no prior sample) to avoid a giant first delta.
-        // Gated on the log channels for symmetry with the rest of
-        // the diagnostic surface; first window after a mid-session
-        // toggle reports avgFrameUs=0 until samples accumulate.
-        if (g_frame.logEnabled) {
-            if (g_prevFrameEndUs != 0) {
-                g_diag.lastFrameDeltaUs = frameEndNowUs - g_prevFrameEndUs;
-                g_diag.windowFrameTimeUs += g_diag.lastFrameDeltaUs;
-                ++g_diag.windowFrameCount;
-            }
-            g_prevFrameEndUs = frameEndNowUs;
-        } else {
-            // Reset so a flip-on later doesn't fold in a stale delta
-            // spanning the off-period.
-            g_prevFrameEndUs = 0;
-        }
-
-        emitPerFrameStatsLine();
+        // Mode A (in-detour, fallback path): display + snapshot swap immediately.
+        finishTopLevelDisplay();
     }
 }
 
@@ -1581,6 +1693,11 @@ static void __cdecl renderMainScene_wrapper() {
     if (!wasActive) {
         g_diag.isTopLevelFiresThisScene = 0;
         g_diag.mainCamCullShowAttemptsThisScene = 0;
+        // Stage 2: clear the early-classify latch at the start of each scene. The
+        // early pass (mwse_classifyMainSceneNow) runs from MGE-XE's BeginScene(0),
+        // which is nested inside renderMainScene_original below, so it re-sets this
+        // after this reset and before the engine's display-only CullShow reads it.
+        g_classifiedEarly = false;
     }
     renderMainScene_original();
     if (!wasActive) {
@@ -1600,6 +1717,41 @@ static void __cdecl renderMainScene_wrapper() {
     // exist) so a mid-frame Lua flag toggle can't leave state
     // inconsistent.
     debugtint::resetFrameTints();
+}
+
+// Stage 2 early-classify entry (mwse_classifyMainSceneNow). Called by MGE-XE at
+// BeginScene(0) with the world camera, BEFORE the engine's renderMainScene CullShow,
+// so the current-frame occlusion verdicts + visible/occluded callbacks are ready for
+// MGE's depth pre-pass. Builds the mask + classifies (NO display); the engine's own
+// scene-0 CullShow then displays the survivors (Mode B). Safe no-op (the in-detour
+// Mode A path runs, today's behaviour) until any guard fails - in particular until the
+// engine has confirmed worldObjectRoot is the render root it traverses.
+void classifyMainSceneNow(void* cameraPtr) {
+    if (g_msocActive) return;                          // a build is already in progress
+    if (!g_inRenderMainScene) return;                  // engine not in its main scene yet -> Mode A
+    if (!g_topLevelRootVerified) return;               // no engine-confirmed worldObjectRoot yet
+    if (g_classifiedEarly) return;                     // already classified this scene
+    if (g_diag.isTopLevelFiresThisScene > 0) return;   // engine already handled this scene
+
+    auto wc = TES3::WorldController::get();
+    NI::Camera* mainCamera = wc ? wc->worldCamera.cameraData.camera.get() : nullptr;
+    if (!mainCamera) return;
+    if (wc->flagMenuMode) return;
+    // Caller may pass the world camera (validated) or nullptr (we resolve it). A
+    // non-null mismatch means it's not the world camera - bail.
+    auto* camera = static_cast<NI::Camera*>(cameraPtr);
+    if (camera && camera != mainCamera) return;
+    camera = mainCamera;
+
+    auto dh = TES3::DataHandler::get();
+    if (!dh || !dh->worldObjectRoot) return;
+
+    // Drive the detour's top-level build+classify on the world root, with display +
+    // snapshot swap deferred (ClassifyOnly). The detour re-gates (scene enabled, cell
+    // wipe, etc.) and sets g_classifiedEarly on success.
+    g_topLevelPhase = TopLevelPhase::ClassifyOnly;
+    CullShow_detour(dh->worldObjectRoot, nullptr, camera);
+    g_topLevelPhase = TopLevelPhase::Normal;  // belt-and-suspenders (the detour consumes it)
 }
 
 
