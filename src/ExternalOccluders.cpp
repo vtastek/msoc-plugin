@@ -182,6 +182,29 @@ bool addPreTransformedOccluder(
 
     const int cap = static_cast<int>(Configuration::OcclusionOccluderMaxTriangles);
     std::lock_guard<std::mutex> lock(g_pendingOccludersMutex);
+
+    // Supersede any still-queued pre-transformed set. Pre-transformed occluders are
+    // screen-space sets regenerated in full every frame (the terrain-box curtain).
+    // The submitter runs on an async cull worker decoupled from the once-per-frame
+    // drain, so a fresh set can arrive before the previous one is drained — stacking
+    // two identical sets and tripping the shared triangle cap, which spuriously
+    // rejected a small, in-budget batch. A new pre-transformed submission therefore
+    // replaces the stale one: drop the queued pre-transformed entries (and their
+    // tris) before the cap check so only the freshest set is rasterized. World-space
+    // additive occluders (addOccluder, preTransformed=false) are left untouched.
+    {
+        size_t w = 0;
+        for (size_t r = 0; r < g_pendingOccluders.size(); ++r) {
+            if (g_pendingOccluders[r].preTransformed) {
+                g_externalOccluderTrisQueued -= g_pendingOccluders[r].triCount;
+            } else {
+                if (w != r) g_pendingOccluders[w] = std::move(g_pendingOccluders[r]);
+                ++w;
+            }
+        }
+        g_pendingOccluders.resize(w);
+    }
+
     if (g_externalOccluderTrisQueued + triCount > cap) {
         static bool warnOnce = true;
         if (warnOnce) {
